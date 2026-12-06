@@ -158,7 +158,14 @@ function migrateData(d){
   if(!d || !Array.isArray(d.currencies)) return JSON.parse(JSON.stringify(seed));
   d.currencies.forEach(c=>{
     if(!c.cards) c.cards=[];
-    c.cards.forEach(cd=>{ if(!cd.paid) cd.paid={}; });
+    c.cards.forEach(cd=>{
+      if(!cd.paid) cd.paid={};
+      if(!cd.payments) cd.payments={};
+      // earlier versions stored one number per month; turn it into a single payment entry
+      Object.keys(cd.paid).forEach(mid=>{
+        if(cd.paid[mid]>0 && !cd.payments[mid]) cd.payments[mid]=[{id:uid(),amount:cd.paid[mid],remark:'Migrated from an earlier version'}];
+      });
+    });
     if(!c.budgetMonths) c.budgetMonths=[];
     c.budgetMonths.forEach(m=>{
       if(m.credited!==undefined && !m.creditedPayments){
@@ -361,11 +368,23 @@ function cardStatementForMonth(c,card,m){
   Object.values(m.vals).forEach(v=>(v.debit||[]).forEach(p=>{ if(p.cardId===card.id) t+=p.amount; }));
   return t;
 }
+function cardPaymentsFor(card,monthId){ if(!card.payments) card.payments={}; return card.payments[monthId]||[]; }
+function cardPaidForMonth(card,monthId){ return sumList(cardPaymentsFor(card,monthId)); }
+// keep the old single-number "paid" field in step with the payment list (older cached copies of the app still read it)
+function syncCardPaid(card,monthId){ if(!card.paid) card.paid={}; card.paid[monthId]=cardPaidForMonth(card,monthId); }
+function cardChargesFor(c,card,m){
+  const out=[];
+  Object.keys(m.vals||{}).forEach(bid=>{
+    const b=c.budgets.find(x=>x.id===bid);
+    ((m.vals[bid]||{}).debit||[]).forEach(p=>{ if(p.cardId===card.id) out.push({p,budget:b?b.name:''}); });
+  });
+  return out;
+}
 function cardDue(c,card){
   let due=0;
   c.budgetMonths.forEach(m=>{
     const stmt = cardStatementForMonth(c,card,m);
-    const paid = (card.paid&&card.paid[m.id])||0;
+    const paid = cardPaidForMonth(card,m.id);
     due += stmt-paid;
   });
   return due;
@@ -495,6 +514,7 @@ function renderContent(){
       <h2>Credit Card Payments <small>Statement fills in automatically from card-tagged debits</small></h2>
       <div class="tw"><table id="cardTable"></table></div>
       <div class="actions"><button class="btn ghost" id="addCard">+ Add card</button></div>
+      <p class="note">Click a Statement total to see the card charges behind it; click a Paid total to see or add individual payments, with an optional remark.</p>
     </section>
 
     <section class="panel">
@@ -817,6 +837,27 @@ function _renderTransferTable(c){
   });
 }
 
+function cardStatementCellHTML(c,cd,m){
+  const key='cardstmt:'+cd.id+':'+m.id;
+  const isOpen=openCells.has(key);
+  const charges=cardChargesFor(c,cd,m);
+  const rows=charges.map(x=>payRowHTML(x.p, x.budget?' <span class="tagcard">'+escapeHtml(x.budget)+'</span>':'', '')).join('') || '<div class="payrow empty">No card charges</div>';
+  return `<td class="debit"><div class="paycell">
+    <div class="sum num" data-togglecell="${key}">${fmt(cardStatementForMonth(c,cd,m))}</div>
+    <div class="paydetail" style="display:${isOpen?'flex':'none'}">${rows}</div>
+  </div></td>`;
+}
+function cardPaidCellHTML(c,cd,m){
+  const key='cardpaid:'+cd.id+':'+m.id;
+  const isOpen=openCells.has(key);
+  const list=cardPaymentsFor(cd,m.id);
+  const rows=list.map(p=>payRowHTML(p,'',`<span class="x" data-delcardpay="${p.id}" data-card="${cd.id}" data-m="${m.id}">×</span>`)).join('') || '<div class="payrow empty">No payments</div>';
+  return `<td class="credit"><div class="paycell">
+    <div class="sum num" data-togglecell="${key}">${fmt(sumList(list))}</div>
+    <div class="paydetail" style="display:${isOpen?'flex':'none'}">${rows}<span class="addpay" data-addcardpay="1" data-card="${cd.id}" data-m="${m.id}">+ add</span></div>
+  </div></td>`;
+}
+
 function _renderCardTable(c){
   const t = document.getElementById('cardTable');
   if(!c.cards.length){ t.innerHTML='<tr><td class="empty">No credit cards yet.</td></tr>'; return; }
@@ -830,16 +871,14 @@ function _renderCardTable(c){
     const collapsed = c.collapsedYears.includes(g.year);
     if(collapsed){
       const per = {}; c.cards.forEach(cd=>per[cd.id]={stmt:0,paid:0});
-      g.items.forEach(m=>{ c.cards.forEach(cd=>{ per[cd.id].stmt += cardStatementForMonth(c,cd,m); per[cd.id].paid += (cd.paid&&cd.paid[m.id])||0; }); });
+      g.items.forEach(m=>{ c.cards.forEach(cd=>{ per[cd.id].stmt += cardStatementForMonth(c,cd,m); per[cd.id].paid += cardPaidForMonth(cd,m.id); }); });
       const cells = c.cards.map(cd=>`<td class="num" style="text-align:center">${fmt(per[cd.id].stmt)}</td><td class="num" style="text-align:center">${fmt(per[cd.id].paid)}</td>`).join('');
       rows += `<tr><td class="rowhead"><span class="x" data-toggleyear="${g.year}">▸</span> ${g.year}</td><td class="rowhead">All ${g.items.length} month${g.items.length>1?'s':''}</td>${cells}</tr>`;
       return;
     }
     g.items.forEach((m,idx)=>{
       const cells = c.cards.map(cd=>{
-        const stmt = cardStatementForMonth(c,cd,m);
-        const paid = (cd.paid&&cd.paid[m.id])||0;
-        return `<td class="num" style="text-align:center">${fmt(stmt)}</td><td><input type="text" inputmode="decimal" data-cardpaid="${cd.id}" data-m="${m.id}" value="${paid||''}"></td>`;
+        return cardStatementCellHTML(c,cd,m) + cardPaidCellHTML(c,cd,m);
       }).join('');
       rows += `<tr>${idx===0?`<td class="rowhead" rowspan="${g.items.length}"><span class="x" data-toggleyear="${g.year}">▾</span> ${g.year}</td>`:''}<td class="rowhead">${monthName(m.label)}</td>${cells}</tr>`;
     });
@@ -854,14 +893,33 @@ function _renderCardTable(c){
     save(); renderTransferTable(c); renderCardTable(c);
   });
 
-  t.querySelectorAll('[data-cardpaid]').forEach(inp=>inp.oninput=()=>{
-    let v = inp.value.replace(/[^0-9.]/g,''); const parts=v.split('.'); if(parts.length>2) v=parts[0]+'.'+parts.slice(1).join(''); inp.value=v;
-    const cd = c.cards.find(x=>x.id===inp.dataset.cardpaid);
-    if(!cd.paid) cd.paid={};
-    cd.paid[inp.dataset.m] = parseFloat(v)||0;
-    save();
-    const dueCells = t.querySelectorAll('tfoot td.due');
-    c.cards.forEach((card,i)=>{ dueCells[i].textContent = `Due ${c.symbol} ${fmt(cardDue(c,card))}`; });
+  t.querySelectorAll('[data-togglecell]').forEach(el=>el.onclick=()=>{
+    const key=el.dataset.togglecell;
+    if(openCells.has(key)) openCells.delete(key); else openCells.add(key);
+    renderCardTable(c);
+  });
+  t.querySelectorAll('[data-toggleremark]').forEach(el=>el.onclick=(e)=>{
+    e.stopPropagation();
+    const key=el.dataset.toggleremark;
+    if(openCells.has(key)) openCells.delete(key); else openCells.add(key);
+    renderCardTable(c);
+  });
+  t.querySelectorAll('[data-addcardpay]').forEach(el=>el.onclick=()=>{
+    const amount=parseFloat(prompt('Amount paid to this card')); if(!amount) return;
+    const remark=prompt('Remark (optional)')||'';
+    const cd=c.cards.find(x=>x.id===el.dataset.card);
+    if(!cd.payments) cd.payments={};
+    if(!cd.payments[el.dataset.m]) cd.payments[el.dataset.m]=[];
+    cd.payments[el.dataset.m].push({id:uid(),amount,remark});
+    syncCardPaid(cd,el.dataset.m);
+    openCells.add('cardpaid:'+cd.id+':'+el.dataset.m);
+    save(); renderAll();
+  });
+  t.querySelectorAll('[data-delcardpay]').forEach(el=>el.onclick=()=>{
+    const cd=c.cards.find(x=>x.id===el.dataset.card);
+    cd.payments[el.dataset.m]=(cd.payments[el.dataset.m]||[]).filter(p=>p.id!==el.dataset.delcardpay);
+    syncCardPaid(cd,el.dataset.m);
+    save(); renderAll();
   });
   t.querySelectorAll('[data-editcard]').forEach(el=>el.onclick=()=>{
     const cd = c.cards.find(x=>x.id===el.dataset.editcard);
